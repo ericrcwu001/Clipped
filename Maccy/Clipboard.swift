@@ -1,5 +1,6 @@
 import AppKit
 import Defaults
+import ImageIO
 import Sauce
 
 class Clipboard {
@@ -13,6 +14,7 @@ class Clipboard {
   private let pasteboard = NSPasteboard.general
 
   private var timer: Timer?
+  let analyticsSessionID = UUID()
 
   private let dynamicTypePrefix = "dyn."
   private let microsoftSourcePrefix = "com.microsoft.ole.source."
@@ -63,10 +65,10 @@ class Clipboard {
   }
 
   @MainActor
-  func copyInMaccy(_ string: String) {
+  func copyInClipped(_ string: String) {
     pasteboard.clearContents()
     pasteboard.setString(string, forType: .string)
-    pasteboard.setString(NSPasteboard.PasteboardType.fromMaccy.rawValue, forType: .source)
+    pasteboard.setString(NSPasteboard.PasteboardType.fromClipped.rawValue, forType: .source)
     sync()
     checkForChangesInPasteboard()
   }
@@ -99,7 +101,7 @@ class Clipboard {
     }
     pasteboard.writeObjects(fileURLItems)
 
-    pasteboard.setString("", forType: .fromMaccy)
+    pasteboard.setString("", forType: .fromClipped)
     pasteboard.setString(item.application ?? "", forType: .source)
     sync()
 
@@ -154,8 +156,9 @@ class Clipboard {
     }
 
     changeCount = pasteboard.changeCount
+    let capturedSourceBundleID = sourceApp?.bundleIdentifier
 
-    if pasteboard.pasteboardItems?.contains(where: { $0.types.contains(.fromMaccy) }) != true {
+    if pasteboard.pasteboardItems?.contains(where: { $0.types.contains(.fromClipped) }) != true {
       // External copy occurred. Stop the current paste stack.
       // Maybe queue it into the paste stack? Configurable behaviour?
       AppState.shared.history.interruptPasteStack()
@@ -177,7 +180,7 @@ class Clipboard {
       return
     }
 
-    if let sourceAppBundle = sourceApp?.bundleIdentifier, shouldIgnore(sourceAppBundle) {
+    if let sourceAppBundle = capturedSourceBundleID, shouldIgnore(sourceAppBundle) {
       return
     }
 
@@ -209,7 +212,8 @@ class Clipboard {
       }
 
       types.forEach { type in
-        contents.append(HistoryItemContent(type: type.rawValue, value: item.data(forType: type)))
+        let value = boundedImageData(item.data(forType: type), type: type)
+        contents.append(HistoryItemContent(type: type.rawValue, value: value))
       }
     })
 
@@ -224,8 +228,10 @@ class Clipboard {
       try? History.shared.insertIntoStorage(historyItem)
     }
 
-    historyItem.application = sourceApp?.bundleIdentifier
+    historyItem.application = capturedSourceBundleID
     historyItem.title = historyItem.generateTitle()
+    historyItem.ensureContentFingerprint()
+    historyItem.ensureThumbnailData()
 
     onNewCopyHooks.forEach({ $0(historyItem) })
   }
@@ -298,6 +304,51 @@ class Clipboard {
 
     NSApp.activate(ignoringOtherApps: true)
     NSApp.hide(self)
+  }
+
+  // Keep full clipboard fidelity for normal images, but cap unusually large
+  // captures before persistence. ImageIO decodes only the bounded raster.
+  private static let maxStoredImageDimension = 4096
+  private static let boundedImageTypes: Set<NSPasteboard.PasteboardType> = [.png, .jpeg, .tiff]
+
+  private func boundedImageData(
+    _ data: Data?,
+    type: NSPasteboard.PasteboardType
+  ) -> Data? {
+    guard let data, Self.boundedImageTypes.contains(type),
+          let source = CGImageSourceCreateWithData(data as CFData, [
+            kCGImageSourceShouldCache: false
+          ] as CFDictionary),
+          let size = HistoryItem.imagePixelSize(from: data),
+          max(size.width, size.height) > Self.maxStoredImageDimension else {
+      return data
+    }
+
+    let options = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceShouldCacheImmediately: false,
+      kCGImageSourceThumbnailMaxPixelSize: Self.maxStoredImageDimension
+    ] as CFDictionary
+    guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else {
+      return data
+    }
+
+    let representation = NSBitmapImageRep(cgImage: image)
+    let fileType: NSBitmapImageRep.FileType
+    let properties: [NSBitmapImageRep.PropertyKey: Any]
+    switch type {
+    case .jpeg:
+      fileType = .jpeg
+      properties = [.compressionFactor: 0.9]
+    case .tiff:
+      fileType = .tiff
+      properties = [:]
+    default:
+      fileType = .png
+      properties = [:]
+    }
+    return representation.representation(using: fileType, properties: properties) ?? data
   }
 
   private func clearFormatting(_ contents: [HistoryItemContent]) -> [HistoryItemContent] {

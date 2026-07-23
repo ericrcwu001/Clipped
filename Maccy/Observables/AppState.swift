@@ -16,6 +16,7 @@ class AppState: Sendable {
   var footer: Footer
   var navigator: NavigationManager
   var preview: SlideoutController
+  var menuBar: MenuBarPanelCoordinator
 
   var searchVisible: Bool {
     if !Defaults[.showSearch] { return false }
@@ -26,7 +27,7 @@ class AppState: Sendable {
   }
 
   var menuIconText: String {
-    var title = history.unpinnedItems.first?.text.shortened(to: 100)
+    var title = history.unpinnedItems.first?.title.shortened(to: 100)
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     title.unicodeScalars.removeAll(where: CharacterSet.newlines.contains)
     return title.shortened(to: 20)
@@ -34,10 +35,17 @@ class AppState: Sendable {
 
   private let about = About()
   private var settingsWindowController: SettingsWindowController?
+  private var settingsWindowCloseObserver: NSObjectProtocol?
+
+  @MainActor
+  var preferencesAreOpen: Bool {
+    settingsWindowController?.window?.isVisible == true
+  }
 
   init(history: History, footer: Footer) {
     self.history = history
     self.footer = footer
+    menuBar = MenuBarPanelCoordinator()
     popup = Popup()
     navigator = NavigationManager(history: history, footer: footer)
     preview = SlideoutController(
@@ -68,7 +76,7 @@ class AppState: Sendable {
         item.action()
       }
     } else {
-      Clipboard.shared.copyInMaccy(history.searchQuery)
+      Clipboard.shared.copyInClipped(history.searchQuery)
       history.searchQuery = ""
     }
   }
@@ -108,7 +116,7 @@ class AppState: Sendable {
   @MainActor
   func openPreferences() { // swiftlint:disable:this function_body_length
     if settingsWindowController == nil {
-      settingsWindowController = SettingsWindowController(
+      let controller = SettingsWindowController(
         panes: [
           Settings.Pane(
             identifier: Settings.PaneIdentifier.general,
@@ -156,6 +164,25 @@ class AppState: Sendable {
           }
         ]
       )
+      settingsWindowController = controller
+
+      if let window = controller.window {
+        settingsWindowCloseObserver = NotificationCenter.default.addObserver(
+          forName: NSWindow.willCloseNotification,
+          object: window,
+          queue: .main
+        ) { [weak self, weak controller] _ in
+          guard let self, self.settingsWindowController === controller else { return }
+          if let observer = self.settingsWindowCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+          }
+          self.settingsWindowCloseObserver = nil
+          self.settingsWindowController = nil
+          Task { @MainActor in
+            self.history.scheduleIdleFlush()
+          }
+        }
+      }
     }
     settingsWindowController?.show()
     settingsWindowController?.window?.orderFrontRegardless()

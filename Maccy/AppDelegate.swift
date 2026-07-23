@@ -1,10 +1,10 @@
 import Defaults
 import KeyboardShortcuts
-import Sparkle
+import SwiftData
 import SwiftUI
 
 class AppDelegate: NSObject, NSApplicationDelegate {
-  var panel: FloatingPanel<ContentView>!
+  var panel: FloatingPanel<MenuBarPanelView>!
 
   @objc
   private lazy var statusItem: NSStatusItem = {
@@ -22,21 +22,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private var statusItemVisibilityObserver: NSKeyValueObservation?
+  private var legacySnapshotTask: Task<Void, Never>?
+  private var terminationTask: Task<Void, Never>?
 
   func applicationWillFinishLaunching(_ notification: Notification) { // swiftlint:disable:this function_body_length
-    #if DEBUG
-    if CommandLine.arguments.contains("enable-testing") {
-      SPUUpdater(hostBundle: Bundle.main,
-                 applicationBundle: Bundle.main,
-                 userDriver: SPUStandardUserDriver(hostBundle: Bundle.main, delegate: nil),
-                 delegate: nil)
-      .automaticallyChecksForUpdates = false
-    }
-    #endif
-
     // Bridge FloatingPanel via AppDelegate.
     AppState.shared.appDelegate = self
 
+    // Initialize the store and purge detached payloads before clipboard
+    // monitoring can insert another history item.
+    let _ = Storage.shared
+    let _ = Analytics.shared
     Clipboard.shared.onNewCopy { History.shared.add($0) }
     Clipboard.shared.start()
 
@@ -86,31 +82,89 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.appearsDisabled = isStatusItemDisabled
       }
     }
+
+    Task {
+      for await enabled in Defaults.updates(.semanticSearchEnabled, initial: false) {
+        if enabled {
+          SemanticIndex.shared.backfillHistory()
+        } else {
+          await SemanticIndex.shared.disable()
+        }
+      }
+    }
+
+    Task {
+      for await enabled in Defaults.updates(.analyticsEnabled, initial: false) where enabled {
+        captureLegacyAnalyticsSnapshotIfNeeded()
+      }
+    }
+  }
+
+  @MainActor
+  private func captureLegacyAnalyticsSnapshotIfNeeded() {
+    guard Defaults[.analyticsEnabled],
+          Defaults[.migrations]["2026-07-analytics-legacy-snapshot"] != true,
+          legacySnapshotTask == nil else { return }
+    let historyContainer = Storage.shared.container
+    legacySnapshotTask = Task { @MainActor [weak self] in
+      defer { self?.legacySnapshotTask = nil }
+      let summary = await LegacyAnalyticsSnapshotLoader(modelContainer: historyContainer).summary()
+      guard !Task.isCancelled else { return }
+      let persisted = await Analytics.shared.setLegacySnapshot(
+        retainedClips: summary.retainedClips,
+        representedCaptures: summary.representedCaptures
+      )
+      if persisted {
+        Defaults[.migrations]["2026-07-analytics-legacy-snapshot"] = true
+      }
+    }
   }
 
   func applicationDidFinishLaunching(_ aNotification: Notification) {
     migrateUserDefaults()
+    captureLegacyAnalyticsSnapshotIfNeeded()
     disableUnusedGlobalHotkeys()
+
+    Task { @MainActor in
+      await Analytics.shared.pruneRawEvents()
+    }
 
     panel = FloatingPanel(
       contentRect: NSRect(origin: .zero, size: Defaults[.windowSize]),
-      identifier: Bundle.main.bundleIdentifier ?? "org.p0deje.Maccy",
+      identifier: Bundle.main.bundleIdentifier ?? "org.ericwu.Clipped",
       statusBarButton: statusItem.button,
       onClose: { AppState.shared.popup.reset() }
     ) {
-      ContentView()
+      MenuBarPanelView()
+    }
+
+    Task { @MainActor in
+      try? await Task.sleep(for: .seconds(5))
+      SemanticIndex.shared.backfillHistory()
     }
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-    panel.toggle(height: AppState.shared.popup.height)
+    if panel.isPresented {
+      AppState.shared.popup.close()
+    } else {
+      AppState.shared.popup.open(height: AppState.shared.popup.height)
+    }
     return true
   }
 
-  func applicationWillTerminate(_ notification: Notification) {
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard terminationTask == nil else { return .terminateLater }
+
     if Defaults[.clearOnQuit] {
       AppState.shared.history.clear()
     }
+    terminationTask = Task { @MainActor [weak self] in
+      await AppState.shared.history.awaitPendingSidecarMutations()
+      self?.terminationTask = nil
+      sender.reply(toApplicationShouldTerminate: true)
+    }
+    return .terminateLater
   }
 
   private func migrateUserDefaults() {
@@ -127,6 +181,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       UserDefaults.standard.removeObject(forKey: "hideTitle")
 
       Defaults[.migrations]["2024-07-01-version-2"] = true
+    }
+
+    if Defaults[.migrations]["2026-07-semantic-search-default"] != true {
+      Defaults[.semanticSearchEnabled] = true
+      Defaults[.searchMode] = .semantic
+      Defaults[.migrations]["2026-07-semantic-search-default"] = true
     }
 
     // The following defaults are not used in Maccy 2.x
@@ -154,7 +214,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       }
     }
 
-    panel.toggle(height: AppState.shared.popup.height, at: .statusItem)
+    MainActor.assumeIsolated {
+      AppState.shared.menuBar.toggleInsights()
+    }
   }
 
   private func synchronizeMenuIconText() {

@@ -40,6 +40,7 @@ class Popup {
   var needsResize = false
   var height: CGFloat = 0
   var headerHeight: CGFloat = 0
+  var panelChromeHeight: CGFloat = 0
   var extraTopHeight: CGFloat = 0
   var extraBottomHeight: CGFloat = 0
   var footerHeight: CGFloat = 0
@@ -47,6 +48,9 @@ class Popup {
   private var eventsMonitor: Any?
 
   private var state: PopupState = .toggle
+  private var isOpening = false
+  private var openingTask: Task<Void, Never>?
+  private var openingID: UUID?
 
   init() {
     KeyboardShortcuts.onKeyDown(for: .popup, action: handleFirstKeyDown)
@@ -73,15 +77,70 @@ class Popup {
   }
 
   func open(height: CGFloat, at popupPosition: PopupPosition = Defaults[.popupPosition]) {
-    AppState.shared.appDelegate?.panel.open(height: height, at: popupPosition)
+    guard !isOpening else { return }
+    guard AppState.shared.appDelegate?.panel.isPresented != true else { return }
+    isOpening = true
+    MainActor.assumeIsolated {
+      AppState.shared.menuBar.beginSession(surface: .history)
+    }
+
+    let id = UUID()
+    openingID = id
+    openingTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        if self.openingID == id {
+          self.isOpening = false
+          self.openingTask = nil
+          self.openingID = nil
+        }
+        if AppState.shared.menuBar.surface != .history {
+          AppState.shared.history.releaseTransientMediaCaches()
+          AppState.shared.history.scheduleIdleFlush()
+        }
+      }
+      AppState.shared.history.cancelIdleFlush()
+      await AppState.shared.history.loadForPopupOpenIfNeeded()
+      guard !Task.isCancelled,
+            AppState.shared.menuBar.surface == .history else { return }
+      AppState.shared.history.startThumbnailBackfillIfNeeded()
+      guard AppState.shared.appDelegate?.panel.isPresented != true else { return }
+      let initialHeight = height > 0 ? height : Defaults[.windowSize].height
+      AppState.shared.appDelegate?.panel.open(height: initialHeight, at: popupPosition)
+    }
   }
 
-  func reset() {
+  @MainActor
+  func cancelPendingOpen() {
+    openingTask?.cancel()
+    openingTask = nil
+    openingID = nil
+    isOpening = false
     state = .toggle
     KeyboardShortcuts.enable(.popup)
   }
 
+  func reset() {
+    openingTask?.cancel()
+    openingTask = nil
+    openingID = nil
+    isOpening = false
+    state = .toggle
+    KeyboardShortcuts.enable(.popup)
+    MainActor.assumeIsolated {
+      AppState.shared.menuBar.didClose()
+    }
+    Task { @MainActor in
+      AppState.shared.preview.cancelAutoOpen()
+      AppState.shared.preview.state = .closed
+      AppState.shared.history.releaseTransientMediaCaches()
+      await AppState.shared.history.stopThumbnailBackfill()
+      AppState.shared.history.scheduleIdleFlush()
+    }
+  }
+
   func close() {
+    isOpening = false
     AppState.shared.appDelegate?.panel.close()  // close() calls reset
   }
 
@@ -105,12 +164,22 @@ class Popup {
   }
 
   func resize(height: CGFloat) {
-    self.height = height + headerHeight + extraTopHeight + extraBottomHeight + footerHeight
+    self.height = height + panelChromeHeight + headerHeight + extraTopHeight + extraBottomHeight + footerHeight
     AppState.shared.appDelegate?.panel.verticallyResize(to: preferredHeight(for: self.height))
     needsResize = false
   }
 
   private func handleFirstKeyDown() {
+    if AppState.shared.appDelegate?.panel.isPresented == true,
+       AppState.shared.menuBar.surface == .insights {
+      MainActor.assumeIsolated {
+        AppState.shared.menuBar.switchToHistory()
+      }
+      state = .opening
+      KeyboardShortcuts.disable(.popup)
+      return
+    }
+
     if isClosed() {
       open(height: height)
       state = .opening
@@ -134,6 +203,31 @@ class Popup {
   }
 
   private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+    guard AppState.shared.appDelegate?.panel.isPresented == true else { return event }
+
+    if event.keyCode == 53 {
+      close()
+      return nil
+    }
+
+    let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    if modifiers == .command {
+      switch event.charactersIgnoringModifiers {
+      case "1":
+        MainActor.assumeIsolated {
+          AppState.shared.menuBar.switchToHistory()
+        }
+        return nil
+      case "2":
+        MainActor.assumeIsolated {
+          AppState.shared.menuBar.switchToInsights()
+        }
+        return nil
+      default:
+        break
+      }
+    }
+
     if isHotKeyCode(Int(event.keyCode)) {
       if let item = History.shared.pressedShortcutItem {
         AppState.shared.navigator.select(item: item)

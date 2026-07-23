@@ -9,7 +9,9 @@ class FloatingPanel<Content: View>: NSPanel, NSWindowDelegate {
   let onClose: () -> Void
 
   override var isMovable: Bool {
-    get { Defaults[.popupPosition] != .statusItem }
+    get {
+      AppState.shared.menuBar.surface == .history && Defaults[.popupPosition] != .statusItem
+    }
     set {}
   }
 
@@ -86,6 +88,47 @@ class FloatingPanel<Content: View>: NSPanel, NSWindowDelegate {
     }
   }
 
+  func open(size: NSSize, at popupPosition: PopupPosition) {
+    let bounded = boundedSize(size)
+    setContentSize(bounded)
+    setFrameOrigin(popupPosition.origin(size: frame.size, statusBarButton: statusBarButton))
+    orderFrontRegardless()
+    makeKey()
+    isPresented = true
+
+    if popupPosition == .statusItem {
+      DispatchQueue.main.async {
+        self.statusBarButton?.isHighlighted = true
+      }
+    }
+  }
+
+  func resize(to size: NSSize, at popupPosition: PopupPosition) {
+    let bounded = boundedSize(size)
+    let top = frame.maxY
+    var origin = frame.origin
+    origin.y = top - bounded.height
+    if popupPosition == .statusItem {
+      origin = popupPosition.origin(size: bounded, statusBarButton: statusBarButton)
+    }
+
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.16
+      animator().setFrame(NSRect(origin: origin, size: bounded), display: true)
+    }
+    statusBarButton?.isHighlighted = popupPosition == .statusItem
+  }
+
+  private func boundedSize(_ size: NSSize) -> NSSize {
+    guard AppState.shared.menuBar.surface == .insights else { return size }
+    let targetScreen = statusBarButton?.window?.screen ?? screen ?? NSScreen.main
+    let maximumHeight = min(760, targetScreen?.visibleFrame.height ?? 760)
+    return NSSize(
+      width: min(640, max(480, size.width)),
+      height: min(maximumHeight, max(520, size.height))
+    )
+  }
+
   func verticallyResize(to newHeight: CGFloat) {
     var newSize = frame.size
     newSize.height = newHeight
@@ -99,6 +142,7 @@ class FloatingPanel<Content: View>: NSPanel, NSWindowDelegate {
   }
 
   func determinePreviewPlacement() {
+    guard AppState.shared.menuBar.surface == .history else { return }
     let preview = AppState.shared.preview
     guard !preview.state.isOpen else { return }
     let newSize = preview.computeSizeWithPreview(frame.size, state: .open)
@@ -108,7 +152,9 @@ class FloatingPanel<Content: View>: NSPanel, NSWindowDelegate {
   func saveWindowPosition() {
     if let screenFrame = screen?.visibleFrame {
       // Only store the size of the window without the preview
-      let width = AppState.shared.preview.contentWidth
+      let width = AppState.shared.menuBar.surface == .history
+        ? AppState.shared.preview.contentWidth
+        : frame.width
 
       let anchorX = frame.minX + width / 2 - screenFrame.minX
       let anchorY = frame.maxY - screenFrame.minY
@@ -117,11 +163,24 @@ class FloatingPanel<Content: View>: NSPanel, NSWindowDelegate {
   }
 
   func saveWindowFrame(frame: NSRect) {
-    Defaults[.windowSize] = frame.size
+    if AppState.shared.menuBar.surface == .insights {
+      Defaults[.insightsWindowSize] = boundedSize(frame.size)
+      return
+    } else {
+      Defaults[.windowSize] = frame.size
+    }
     saveWindowPosition()
   }
 
   func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+    if AppState.shared.menuBar.surface == .insights {
+      let size = boundedSize(frameSize)
+      if inLiveResize {
+        Defaults[.insightsWindowSize] = size
+      }
+      return size
+    }
+
     let preview = AppState.shared.preview
 
     if inLiveResize && preview.resizingMode == .none {
@@ -169,15 +228,21 @@ class FloatingPanel<Content: View>: NSPanel, NSWindowDelegate {
   }
 
   func windowWillStartLiveResize(_ notification: Notification) {
+    guard AppState.shared.menuBar.surface == .history else { return }
     AppState.shared.preview.cancelAutoOpen()
   }
 
   func windowDidEndLiveResize(_ notification: Notification) {
+    guard AppState.shared.menuBar.surface == .history else {
+      Defaults[.insightsWindowSize] = frame.size
+      return
+    }
     AppState.shared.preview.startAutoOpen()
     AppState.shared.preview.endResize()
   }
 
   func windowDidBecomeKey(_ notification: Notification) {
+    guard AppState.shared.menuBar.surface == .history else { return }
     AppState.shared.preview.enableAutoOpen()
 
     if AppState.shared.navigator.leadHistoryItem != nil {
@@ -186,6 +251,7 @@ class FloatingPanel<Content: View>: NSPanel, NSWindowDelegate {
   }
 
   func windowDidResignKey(_ notification: Notification) {
+    guard AppState.shared.menuBar.surface == .history else { return }
     AppState.shared.preview.disableAutoOpen()
   }
 

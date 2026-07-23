@@ -8,6 +8,7 @@ class Search {
     case fuzzy
     case regexp
     case mixed
+    case semantic
 
     var id: Self { self }
 
@@ -21,6 +22,8 @@ class Search {
         return NSLocalizedString("Regex", tableName: "GeneralSettings", comment: "")
       case .mixed:
         return NSLocalizedString("Mixed", tableName: "GeneralSettings", comment: "")
+      case .semantic:
+        return "Semantic"
       }
     }
   }
@@ -28,6 +31,12 @@ class Search {
   struct SearchResult: Equatable {
     var score: Double?
     var object: Searchable
+    var ranges: [Range<String.Index>] = []
+  }
+
+  struct ValueSearchResult<Value> {
+    var score: Double?
+    var value: Value
     var ranges: [Range<String.Index>] = []
   }
 
@@ -48,9 +57,77 @@ class Search {
       return simpleSearch(string: string, within: within, options: .regularExpression)
     case .fuzzy:
       return fuzzySearch(string: string, within: within)
+    case .semantic:
+      let exact = simpleSearch(string: string, within: within, options: .caseInsensitive)
+      return exact.isEmpty ? fuzzySearch(string: string, within: within) : exact
     default:
       return simpleSearch(string: string, within: within, options: .caseInsensitive)
     }
+  }
+
+  // Search scalar records without constructing HistoryItemDecorator objects.
+  // The paginated history uses this to resolve only matching SwiftData models.
+  func searchValues<Value>(
+    string: String,
+    within values: [Value],
+    title: (Value) -> String
+  ) -> [ValueSearchResult<Value>] {
+    guard !string.isEmpty else {
+      return values.map { ValueSearchResult(value: $0) }
+    }
+
+    switch Defaults[.searchMode] {
+    case .mixed:
+      let exact = simpleValueSearch(string: string, within: values, title: title, options: .caseInsensitive)
+      if !exact.isEmpty { return exact }
+      let regexp = simpleValueSearch(string: string, within: values, title: title, options: .regularExpression)
+      return regexp.isEmpty ? fuzzyValueSearch(string: string, within: values, title: title) : regexp
+    case .regexp:
+      return simpleValueSearch(string: string, within: values, title: title, options: .regularExpression)
+    case .fuzzy:
+      return fuzzyValueSearch(string: string, within: values, title: title)
+    case .semantic:
+      let exact = simpleValueSearch(string: string, within: values, title: title, options: .caseInsensitive)
+      return exact.isEmpty ? fuzzyValueSearch(string: string, within: values, title: title) : exact
+    default:
+      return simpleValueSearch(string: string, within: values, title: title, options: .caseInsensitive)
+    }
+  }
+
+  private func simpleValueSearch<Value>(
+    string: String,
+    within values: [Value],
+    title: (Value) -> String,
+    options: NSString.CompareOptions
+  ) -> [ValueSearchResult<Value>] {
+    values.compactMap { value in
+      let candidate = title(value)
+      guard let range = candidate.range(of: string, options: options, range: nil, locale: nil) else {
+        return nil
+      }
+      return ValueSearchResult(value: value, ranges: [range])
+    }
+  }
+
+  private func fuzzyValueSearch<Value>(
+    string: String,
+    within values: [Value],
+    title: (Value) -> String
+  ) -> [ValueSearchResult<Value>] {
+    let pattern = fuse.createPattern(from: string)
+    return values.compactMap { value in
+      var candidate = title(value)
+      if candidate.count > fuzzySearchLimit {
+        candidate = String(candidate.prefix(fuzzySearchLimit))
+      }
+      guard let result = fuse.search(pattern, in: candidate) else { return nil }
+      let ranges = result.ranges.map { range in
+        let lower = candidate.index(candidate.startIndex, offsetBy: range.lowerBound)
+        let upper = candidate.index(candidate.startIndex, offsetBy: range.upperBound + 1)
+        return lower..<upper
+      }
+      return ValueSearchResult(score: result.score, value: value, ranges: ranges)
+    }.sorted { ($0.score ?? 0) < ($1.score ?? 0) }
   }
 
   private func fuzzySearch(string: String, within: [Searchable]) -> [SearchResult] {

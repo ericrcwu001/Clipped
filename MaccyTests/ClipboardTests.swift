@@ -1,6 +1,6 @@
 import XCTest
 import Defaults
-@testable import Maccy
+@testable import Clipped
 
 // swiftlint:disable type_body_length
 class ClipboardTests: XCTestCase {
@@ -218,15 +218,15 @@ class ClipboardTests: XCTestCase {
     XCTAssertEqual(pasteboard.string(forType: .string), "foo")
     XCTAssertEqual(pasteboard.data(forType: .tiff), imageData)
     XCTAssertEqual(pasteboard.string(forType: .fileURL), "file://foo.bar")
-    XCTAssertEqual(pasteboard.string(forType: .fromMaccy), "")
+    XCTAssertEqual(pasteboard.string(forType: .fromClipped), "")
     XCTAssertEqual(pasteboard.string(forType: .source), "com.foo.bar")
   }
 
   @MainActor
   func testCopyString() {
-    clipboard.copyInMaccy("foo")
+    clipboard.copyInClipped("foo")
     XCTAssertEqual(pasteboard.string(forType: .string), "foo")
-    XCTAssertEqual(pasteboard.string(forType: .source), NSPasteboard.PasteboardType.fromMaccy.rawValue)
+    XCTAssertEqual(pasteboard.string(forType: .source), NSPasteboard.PasteboardType.fromClipped.rawValue)
   }
 
   @MainActor
@@ -244,7 +244,7 @@ class ClipboardTests: XCTestCase {
     item.application = "com.foo.bar"
     clipboard.copy(item, removeFormatting: true)
     XCTAssertEqual(pasteboard.string(forType: .string), "foo")
-    XCTAssertEqual(pasteboard.string(forType: .fromMaccy), "")
+    XCTAssertEqual(pasteboard.string(forType: .fromClipped), "")
     XCTAssertEqual(pasteboard.string(forType: .source), "com.foo.bar")
     XCTAssertEqual(pasteboard.string(forType: .fileURL), "file://foo.bar")
     XCTAssertNil(pasteboard.data(forType: .rtf))

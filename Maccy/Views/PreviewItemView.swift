@@ -51,7 +51,7 @@ struct PreviewItemView: View {
         }
       } else {
         ScrollView {
-          Text(item.text)
+          Text(item.previewText(upTo: HistoryItemDecorator.previewTextPageSize))
             .font(.body)
         }
       }
@@ -72,10 +72,10 @@ struct PreviewItemView: View {
         }
       }
 
-      if item.hasImage, let image = item.item.image {
+      if item.hasImage, let dimensions = item.item.imageDimensions {
         HStack(spacing: 3) {
           Text("Dimensions", tableName: "PreviewItemView")
-          Text("\(Int(image.pixelSize.width))×\(Int(image.pixelSize.height))")
+          Text(dimensions)
         }
       }
 
@@ -97,5 +97,15 @@ struct PreviewItemView: View {
       }
     }
     .controlSize(.small)
+    .task {
+      item.prepareLegacyMetadataForPreview()
+      // Resolving the special Universal Clipboard icon inspects `contents`.
+      // Keep that work on the explicit preview path so scrolling list rows
+      // remains scalar/thumbnail-only.
+      item.refreshApplicationImageIfNeeded()
+    }
+    .onDisappear {
+      item.cleanupPreviewImage()
+    }
   }
 }

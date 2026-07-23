@@ -50,10 +50,18 @@ struct HistoryItemView: View {
       selectionIndex: visualIndex,
       selectionAppearance: selectionAppearance
     ) {
-      Text(verbatim: item.title)
+      Text(verbatim: item.displayTitle)
     }
     .onAppear {
+      item.startObservationIfNeeded()
       item.ensureThumbnailImage()
+      if item.isUnpinned {
+        appState.history.itemDidAppear(at: index)
+      }
+    }
+    .onDisappear {
+      item.cancelSelectionLoad()
+      item.cleanupImages()
     }
     .onTapGesture {
       if NSEvent.modifierFlags.contains(.command) && appState.multiSelectionEnabled {

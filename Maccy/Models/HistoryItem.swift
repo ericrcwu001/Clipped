@@ -1,5 +1,7 @@
 import AppKit
+import CryptoKit
 import Defaults
+import ImageIO
 import Sauce
 import SwiftData
 import Vision
@@ -49,7 +51,7 @@ class HistoryItem {
 
   private static let transientTypes: [String] = [
     NSPasteboard.PasteboardType.modified.rawValue,
-    NSPasteboard.PasteboardType.fromMaccy.rawValue,
+    NSPasteboard.PasteboardType.fromClipped.rawValue,
     NSPasteboard.PasteboardType.linkPresentationMetadata.rawValue,
     NSPasteboard.PasteboardType.customWebKitPasteboardData.rawValue,
     NSPasteboard.PasteboardType.source.rawValue,
@@ -65,6 +67,21 @@ class HistoryItem {
   var numberOfCopies: Int = 1
   var pin: String?
   var title = ""
+  // Stable across duplicate collapse and independent of SwiftData's store-local
+  // persistent identifier. Analytics and semantic sidecars use this value.
+  var stableID: UUID?
+  var contentFingerprint: String?
+  // Optional scalar metadata keeps list rendering from faulting the full
+  // `contents` relationship for legacy image payloads.
+  var containsImage: Bool?
+  var imagePixelWidth: Int?
+  var imagePixelHeight: Int?
+
+  // Pre-rendered thumbnail bytes for image items. Small JPEG (~5-10 KB) used by
+  // the list UI so browsing never has to fault in the full `contents`
+  // relationship. Nil for text/file items and for image items that pre-date
+  // this migration (backfilled lazily — see `History.backfillThumbnails`).
+  var thumbnailData: Data?
 
   @Relationship(deleteRule: .cascade, inverse: \HistoryItemContent.item)
   var contents: [HistoryItemContent] = []
@@ -72,7 +89,16 @@ class HistoryItem {
   init(contents: [HistoryItemContent] = []) {
     self.firstCopiedAt = firstCopiedAt
     self.lastCopiedAt = lastCopiedAt
+    self.stableID = UUID()
     self.contents = contents
+  }
+
+  @discardableResult
+  func ensureStableID() -> UUID {
+    if let stableID { return stableID }
+    let id = UUID()
+    stableID = id
+    return id
   }
 
   func supersedes(_ item: HistoryItem) -> Bool {
@@ -85,8 +111,119 @@ class HistoryItem {
       }
   }
 
+  func ensureContentFingerprint() {
+    guard contentFingerprint == nil else { return }
+    // Empty string is a persisted sentinel for transient-only items, keeping
+    // the metadata backfiller from retrying them forever.
+    contentFingerprint = Self.makeContentFingerprint(from: contents) ?? ""
+  }
+
+  static func makeContentFingerprint(from contents: [HistoryItemContent]) -> String? {
+    let stableContents = contents
+      .filter { !transientTypes.contains($0.type) }
+      .sorted { lhs, rhs in
+        if lhs.type == rhs.type {
+          return (lhs.value ?? Data()).lexicographicallyPrecedes(rhs.value ?? Data())
+        }
+        return lhs.type < rhs.type
+      }
+
+    guard !stableContents.isEmpty else { return nil }
+
+    var hasher = SHA256()
+    for content in stableContents {
+      hasher.update(data: Data(content.type.utf8))
+      hasher.update(data: Data([0]))
+      if let value = content.value {
+        hasher.update(data: Data(String(value.count).utf8))
+        hasher.update(data: Data([0]))
+        hasher.update(data: value)
+      } else {
+        hasher.update(data: Data("-1".utf8))
+        hasher.update(data: Data([0]))
+      }
+      hasher.update(data: Data([0xff]))
+    }
+
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+  }
+
+  // 2x retina capacity for a 340x40 row tile, JPEG-encoded. Keeps each
+  // thumbnail under ~10 KB so the entire history's worth fits in a few MB.
+  static let thumbnailMaxPixelSize = NSSize(width: 680, height: 80)
+  static let thumbnailJPEGQuality: CGFloat = 0.7
+
+  // ImageIO creates only the small target raster instead of decoding a full
+  // source image into an NSImage/IOSurface first.
+  static func makeThumbnailData(from data: Data) -> Data? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, [
+      kCGImageSourceShouldCache: false
+    ] as CFDictionary),
+    let sourceSize = imagePixelSize(from: data) else { return nil }
+    let scale = min(
+      min(
+        thumbnailMaxPixelSize.width / CGFloat(sourceSize.width),
+        thumbnailMaxPixelSize.height / CGFloat(sourceSize.height)
+      ),
+      1
+    )
+    let maxPixelSize = max(1, Int(ceil(max(
+      CGFloat(sourceSize.width) * scale,
+      CGFloat(sourceSize.height) * scale
+    ))))
+    let options = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceShouldCacheImmediately: false,
+      kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+    ] as CFDictionary
+    guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return nil }
+    let rep = NSBitmapImageRep(cgImage: thumbnail)
+
+    return rep.representation(
+      using: .jpeg,
+      properties: [.compressionFactor: HistoryItem.thumbnailJPEGQuality]
+    )
+  }
+
+  func ensureThumbnailData() {
+    guard thumbnailData == nil || containsImage == nil else { return }
+    guard let data = imageData else {
+      containsImage = false
+      thumbnailData = Data()
+      return
+    }
+    containsImage = true
+    if let dimensions = Self.imagePixelSize(from: data) {
+      imagePixelWidth = dimensions.width
+      imagePixelHeight = dimensions.height
+    }
+    // Empty data records a completed-but-undecodable thumbnail attempt so the
+    // bounded backfiller does not retry the same payload forever.
+    thumbnailData = HistoryItem.makeThumbnailData(from: data) ?? Data()
+  }
+
+  static func imagePixelSize(from data: Data) -> (width: Int, height: Int)? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, [
+      kCGImageSourceShouldCache: false
+    ] as CFDictionary),
+    let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, [
+      kCGImageSourceShouldCache: false
+    ] as CFDictionary) as? [CFString: Any],
+    let width = properties[kCGImagePropertyPixelWidth] as? Int,
+    let height = properties[kCGImagePropertyPixelHeight] as? Int else {
+      return nil
+    }
+    return (width, height)
+  }
+
+  var imageDimensions: String? {
+    guard let imagePixelWidth, let imagePixelHeight else { return nil }
+    return "\(imagePixelWidth) × \(imagePixelHeight)"
+  }
+
   func generateTitle() -> String {
-    guard image == nil else {
+    guard imageData == nil else {
       Task {
         self.performTextRecognition()
       }
@@ -127,6 +264,30 @@ class HistoryItem {
     } else {
       title
     }
+  }
+
+  func previewableText(upTo maxLength: Int) -> String {
+    if !fileURLs.isEmpty {
+      return fileURLs
+        .compactMap { $0.absoluteString.removingPercentEncoding }
+        .joined(separator: "\n")
+        .shortened(to: maxLength)
+    } else if let text = text(upTo: maxLength), !text.isEmpty {
+      return text
+    } else if let rtf = rtf, !rtf.string.isEmpty {
+      return rtf.string.shortened(to: maxLength)
+    } else if let html = html, !html.string.isEmpty {
+      return html.string.shortened(to: maxLength)
+    } else {
+      return title.shortened(to: maxLength)
+    }
+  }
+
+  func hasPreviewableText(after maxLength: Int) -> Bool {
+    if let textData = contentData([.string]) {
+      return textData.count > maxLength
+    }
+    return previewableText.count > maxLength
   }
 
   var fileURLs: [URL] {
@@ -182,6 +343,20 @@ class HistoryItem {
     return String(data: data, encoding: .utf8)
   }
 
+  var textByteSize: Int {
+    return contentData([.string])?.count ?? 0
+  }
+
+  func text(upTo maxLength: Int) -> String? {
+    guard let data = contentData([.string]) else {
+      return nil
+    }
+
+    let byteLimit = min(data.count, maxLength * 4)
+    return String(data: data.prefix(byteLimit), encoding: .utf8)?
+      .shortened(to: maxLength)
+  }
+
   var modified: Int? {
     guard let data = contentData([.modified]),
           let modified = String(data: data, encoding: .utf8) else {
@@ -191,7 +366,7 @@ class HistoryItem {
     return Int(modified)
   }
 
-  var fromMaccy: Bool { contentData([.fromMaccy]) != nil }
+  var fromClipped: Bool { contentData([.fromClipped]) != nil }
   var universalClipboard: Bool { contentData([.universalClipboard]) != nil }
 
   private var universalClipboardImage: Bool { universalClipboard && fileURLs.first?.pathExtension == "jpeg" }
@@ -238,6 +413,23 @@ class HistoryItem {
       return observation.topCandidates(1).first?.string
     }
 
-    self.title = recognizedStrings.joined(separator: "\n")
+    let recognizedText = recognizedStrings.joined(separator: "\n")
+    self.title = recognizedText
+    if let stableClipID = stableID,
+       let contentFingerprint,
+       recognizedText.count >= 3 {
+      let input = SemanticDocumentInput(
+        stableClipID: stableClipID,
+        contentFingerprint: contentFingerprint,
+        text: recognizedText
+      )
+      Task { @MainActor in
+        SemanticIndex.shared.enqueue(input)
+      }
+    } else {
+      Task { @MainActor in
+        SemanticIndex.shared.backfillHistory()
+      }
+    }
   }
 }

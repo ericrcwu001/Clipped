@@ -18,6 +18,17 @@ class ApplicationImage {
     self.image = image
   }
 
+  deinit {
+    invalidate()
+  }
+
+  func invalidate() {
+    eventSource?.cancel()
+    eventSource = nil
+    image = nil
+    lastChecked = nil
+  }
+
   var nsImage: NSImage {
     guard let bundleIdentifier else {
       return Self.fallbackImage

@@ -1,6 +1,7 @@
 import XCTest
 import Defaults
-@testable import Maccy
+import SwiftData
+@testable import Clipped
 
 @MainActor
 class HistoryTests: XCTestCase {
@@ -11,6 +12,7 @@ class HistoryTests: XCTestCase {
   override func setUp() {
     super.setUp()
     history.clearAll()
+    try? Storage.shared.cleanupOrphanedContents()
     Defaults[.size] = 10
     Defaults[.sortBy] = .firstCopiedAt
   }
@@ -19,6 +21,8 @@ class HistoryTests: XCTestCase {
     super.tearDown()
     Defaults[.size] = savedSize
     Defaults[.sortBy] = savedSortBy
+    history.clearAll()
+    try? Storage.shared.cleanupOrphanedContents()
   }
 
   func testDefaultIsEmpty() {
@@ -51,6 +55,54 @@ class HistoryTests: XCTestCase {
     XCTAssertEqual(history.items[0].item.pin, "f")
     XCTAssertEqual(history.items[0].item.title, "xyz")
     XCTAssertEqual(history.items[0].item.application, "iTerm.app")
+  }
+
+  func testDuplicateDoesNotOrphanContents() throws {
+    let first = historyItem("duplicate")
+    first.pin = "f"
+    first.title = "Pinned duplicate"
+    history.add(first)
+
+    let replacement = historyItem("duplicate")
+    history.add(replacement)
+    try Storage.shared.context.save()
+
+    let storedItems = try Storage.shared.context.fetch(FetchDescriptor<HistoryItem>())
+    let storedContents = try Storage.shared.context.fetch(FetchDescriptor<HistoryItemContent>())
+    XCTAssertEqual(storedItems.count, 1)
+    XCTAssertEqual(storedContents.count, 1)
+    XCTAssertTrue(storedContents.allSatisfy { $0.item === storedItems[0] })
+    XCTAssertEqual(storedItems[0].pin, "f")
+    XCTAssertEqual(storedItems[0].title, "Pinned duplicate")
+    XCTAssertEqual(storedContents[0].value, "duplicate".data(using: .utf8))
+  }
+
+  func testCleanupOrphanedContentsPreservesOwnedHistory() throws {
+    history.clearAll()
+    try Storage.shared.cleanupOrphanedContents()
+
+    let unpinned = historyItem("owned-unpinned")
+    history.add(unpinned)
+    let pinned = historyItem("owned-pinned")
+    pinned.pin = "p"
+    history.add(pinned)
+
+    let orphan = HistoryItemContent(
+      type: NSPasteboard.PasteboardType.png.rawValue,
+      value: Data(repeating: 0xab, count: 1024)
+    )
+    Storage.shared.context.insert(orphan)
+    try Storage.shared.context.save()
+
+    XCTAssertEqual(try Storage.shared.cleanupOrphanedContents(), 1)
+    XCTAssertEqual(try Storage.shared.cleanupOrphanedContents(), 0)
+
+    let storedItems = try Storage.shared.context.fetch(FetchDescriptor<HistoryItem>())
+    let storedContents = try Storage.shared.context.fetch(FetchDescriptor<HistoryItemContent>())
+    XCTAssertEqual(storedItems.count, 2)
+    XCTAssertEqual(storedContents.count, 2)
+    XCTAssertTrue(storedContents.allSatisfy { $0.item != nil })
+    XCTAssertEqual(storedItems.first(where: { $0.pin == "p" })?.title, pinned.title)
   }
 
   func testAddingItemThatIsSupersededByExisting() {
@@ -142,7 +194,7 @@ class HistoryTests: XCTestCase {
         value: "one".data(using: .utf8)
       ),
       HistoryItemContent(
-        type: NSPasteboard.PasteboardType.fromMaccy.rawValue,
+        type: NSPasteboard.PasteboardType.fromClipped.rawValue,
         value: "".data(using: .utf8)
       )
     ]
@@ -168,7 +220,7 @@ class HistoryTests: XCTestCase {
     let modifiedItemDecorator = history.add(modifiedItem)
 
     XCTAssertEqual(history.items, [modifiedItemDecorator])
-    XCTAssertEqual(history.items[0].text, "bar")
+    XCTAssertEqual(history.items[0].item.text, "bar")
   }
 
   func testClearingUnpinned() {
@@ -194,6 +246,21 @@ class HistoryTests: XCTestCase {
     XCTAssertEqual(history.items.count, 10)
     XCTAssertTrue(history.items.contains(items[10]))
     XCTAssertFalse(history.items.contains(items[0]))
+  }
+
+  func testLoadPaginatesLargeHistory() async throws {
+    Defaults[.size] = 250
+    for index in 0..<250 {
+      history.add(historyItem("item-\(index)"))
+    }
+
+    try await history.load()
+
+    XCTAssertEqual(history.unpinnedItems.count, 50)
+    let storedCount = try Storage.shared.context.fetchCount(
+      FetchDescriptor<HistoryItem>(predicate: #Predicate { $0.pin == nil })
+    )
+    XCTAssertEqual(storedCount, 250)
   }
 
   func testMaxSizeIgnoresPinned() {
