@@ -1,8 +1,8 @@
 <p align="center">
-  <img width="128" src="Maccy/Assets.xcassets/AppIcon.appiconset/AppIcon%20(Big%20Sur)-128w.png" alt="Clipped icon">
+  <img width="192" src="Maccy/Assets.xcassets/AppIcon.appiconset/AppIcon%20(Big%20Sur)-256w.png?raw=true" alt="Clipped app icon">
 </p>
 
-# Clipped
+<h1 align="center">Clipped</h1>
 
 Clipped is a private, local-first clipboard manager for macOS. It keeps clipboard history easy to search and reuse while moving large payloads out of the app's live memory footprint.
 
